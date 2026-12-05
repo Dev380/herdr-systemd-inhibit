@@ -1,8 +1,9 @@
 # Herdr systemd sleep inhibitor
 
-A Herdr plugin that holds a logind sleep inhibitor while any Herdr agent is
-`working`, and releases it when none is. The machine stays awake through long
-agent runs, then goes back to its normal sleep policy.
+A Herdr plugin that holds a logind *idle* inhibitor while any Herdr agent is
+`working`, and releases it when none is. Idle daemons then pause their own
+timers, and the machine goes back to its normal sleep policy once the agents
+finish.
 
 ## Install
 
@@ -57,7 +58,7 @@ in `inhibit.mjs` if you prefer something other than `☕`.
   looks like `systemd-inhibit`, so a stale file cannot fake the icon.
 
 ```
-systemd-inhibit --what=sleep --mode=block --who=Herdr --why="1 agent working (pi)" \
+systemd-inhibit --what=idle --mode=block --who=Herdr --why="1 agent working (pi)" \
   node inhibit.mjs --keeper --socket "$HERDR_SOCKET_PATH"
 ```
 
@@ -66,12 +67,30 @@ crashed hook cannot leave the machine permanently awake. Status events start
 and stop the lock immediately; the 60 second poll is only a backstop, so at
 worst a stale lock survives a minute (about three after the server exits).
 
-`status` is on demand rather than a toast on every transition, because a
-multi-turn agent run flips between `working` and `idle` constantly and would
-spam the screen.
+## Why `idle`, not `sleep`
 
-Only `sleep` is inhibited, so the idle action (screen lock, screensaver) still
-behaves normally.
+Blocking `sleep` looks like the obvious choice, and it does stop the suspend,
+but it breaks the idle daemon instead. hypridle (0.1.8, the version this was
+checked against) only watches logind's `BlockInhibited` for `idle`, not for
+`sleep`. With a `sleep` inhibitor held, hypridle still fires its suspend rule
+once, `systemctl sleep` comes back `Operation denied due to active block
+inhibitor`, and hypridle has no retry: the rule stays fired until the Wayland
+idle notification resumes, which only happens when the user touches the
+machine. Walk away with agents running and the machine stays awake for hours.
+
+Blocking `idle` instead uses the mechanism hypridle supports. It logs
+`systemd idle inhibit active`, skips its rules while the lock is held, and when
+the lock is released it rebuilds the idle notifications from scratch, so the
+lock and suspend timers start over and sleep happens one timeout after the last
+agent finishes.
+
+The trade-off is that hypridle pauses *all* its rules, so the screen does not
+lock while agents work. Add `ignore_inhibit = true` to the lock listener in
+`hypridle.conf` to keep locking on schedule; the suspend listener should keep
+the default so it still waits for the agents.
+
+Only `idle` is inhibited, so an explicit `systemctl suspend`, a lid close, or
+logind's own `IdleAction` still works when you mean it.
 
 ## Notes
 
@@ -84,4 +103,7 @@ behaves normally.
   not set, as is the case for the tab-bar command. Deleting those files is
   safe; the next event recreates them.
 - Plugin command output, including the one-line start/release log, is available
-  with `herdr plugin log herdr-systemd-inhibit`.
+  with `herdr plugin log list --plugin herdr-systemd-inhibit`.
+- Upgrading from a version that blocked `sleep`: the next reconcile sees the old
+  keeper's `--what` in its command line, stops it and starts an `idle` one, so
+  no stale `sleep` lock is left behind.

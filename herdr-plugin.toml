@@ -1,6 +1,6 @@
 id = "herdr-systemd-inhibit"
 name = "Systemd sleep inhibitor"
-version = "0.1.0"
+version = "0.1.1"
 # Agent-status events and the agent.list method used here are present in the
 # 0.9.x socket API; tested on 0.9.5.
 min_herdr_version = "0.9.0"

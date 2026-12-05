@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-// Hold a logind sleep inhibitor while any Herdr agent is working, and release
-// it when none is. One file, two modes:
+// Hold a logind idle inhibitor while any Herdr agent is working, and release it
+// when none is. Idle daemons then pause their own timers instead of trying to
+// sleep and failing; see "Why idle, not sleep" in README.md.
 //
+//   node inhibit.mjs             reconcile once; used by the startup and event
+//                                hooks in herdr-plugin.toml
 //   node inhibit.mjs             reconcile once; used by the startup and event
 //                                hooks in herdr-plugin.toml
 //   node inhibit.mjs --keeper    run under systemd-inhibit; exits when no agent
@@ -39,6 +42,12 @@ const TAB_ICON = "\u2615";
 // Agents in these states are doing work worth keeping the machine awake for.
 // "blocked" means the agent is waiting on a human, so sleeping is fine then.
 const ACTIVE_STATUSES = new Set(["working"]);
+// "idle" rather than "sleep": an idle daemon that watches logind's
+// BlockInhibited (hypridle does) pauses its own rules while this is held and
+// restarts them afterwards. Blocking "sleep" instead lets the daemon fire its
+// suspend command once, have it denied, and never retry until the user touches
+// the machine. See "Why idle, not sleep" in README.md.
+const INHIBIT_WHAT = "idle";
 // Backstop only: status events start and stop the lock immediately. The poll
 // catches a missed event, a restarted server, or a plugin crash.
 const POLL_MS = 60_000;
@@ -153,6 +162,17 @@ function isInhibitor(pid) {
 	}
 }
 
+// The --what of a running keeper, so a lock left by an older version that
+// blocked a different type gets replaced instead of silently kept.
+function inhibitorWhat(pid) {
+	try {
+		const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+		return argv.find((arg) => arg.startsWith("--what="))?.slice(7) ?? null;
+	} catch {
+		return null; // Unknown: do not fight over it.
+	}
+}
+
 function liveInhibitorPid(stateDir) {
 	let pid;
 	try {
@@ -195,7 +215,7 @@ function startInhibitor(stateDir, socketPath, agents) {
 	const child = spawn(
 		"systemd-inhibit",
 		[
-			"--what=sleep",
+			`--what=${INHIBIT_WHAT}`,
 			"--mode=block",
 			"--who=Herdr",
 			`--why=${describe(agents)}`,
@@ -210,7 +230,7 @@ function startInhibitor(stateDir, socketPath, agents) {
 	child.on("error", (error) => log(`could not start systemd-inhibit: ${error.message}`));
 	child.unref();
 	writeFileSync(pidPath(stateDir), `${child.pid}\n`);
-	log(`holding sleep inhibitor (pid ${child.pid}) for ${describe(agents)}`);
+	log(`holding idle inhibitor (pid ${child.pid}) for ${describe(agents)}`);
 }
 
 function stopInhibitor(stateDir, pid) {
@@ -226,7 +246,7 @@ function stopInhibitor(stateDir, pid) {
 		}
 	}
 	rmSync(pidPath(stateDir), { force: true });
-	log(`released sleep inhibitor (pid ${pid})`);
+	log(`released idle inhibitor (pid ${pid})`);
 }
 
 async function reconcile(socketPath, stateDir) {
@@ -237,8 +257,15 @@ async function reconcile(socketPath, stateDir) {
 		if (agents === null) return; // Cannot tell; the keeper polls anyway.
 		const active = activeAgents(agents);
 		const pid = liveInhibitorPid(stateDir);
-		if (active.length > 0 && pid === null) startInhibitor(stateDir, socketPath, active);
-		else if (active.length === 0 && pid !== null) stopInhibitor(stateDir, pid);
+		if (active.length > 0 && pid !== null && inhibitorWhat(pid) !== INHIBIT_WHAT) {
+			// A keeper from an older version holds a different type; replace it.
+			stopInhibitor(stateDir, pid);
+			startInhibitor(stateDir, socketPath, active);
+		} else if (active.length > 0 && pid === null) {
+			startInhibitor(stateDir, socketPath, active);
+		} else if (active.length === 0 && pid !== null) {
+			stopInhibitor(stateDir, pid);
+		}
 	} finally {
 		if (lock) rmSync(lock, { force: true });
 	}
